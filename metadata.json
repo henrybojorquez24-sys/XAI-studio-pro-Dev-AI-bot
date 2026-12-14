@@ -1,0 +1,6 @@
+{
+  "name": "Gemini App Studio | Pro Dev",
+  "description": "An advanced AI-powered web app development studio and playground leveraging Gemini models, real-time live previews, code inspection, template gallery, and local project management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
