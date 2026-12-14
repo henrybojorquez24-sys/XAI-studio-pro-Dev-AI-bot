@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import { createHmac, randomBytes, timingSafeEqual, createHash } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -15,6 +16,370 @@ app.use(express.json({ limit: '10mb' }));
 
 const apiKey = process.env.GEMINI_API_KEY || '';
 const ai = new GoogleGenAI({ apiKey: apiKey });
+
+type OAuthProvider = 'google' | 'github';
+
+interface OAuthUser {
+  provider: OAuthProvider;
+  id: string;
+  name: string;
+  email: string | null;
+  avatarUrl: string | null;
+}
+
+interface OAuthState {
+  provider: OAuthProvider;
+  state: string;
+  verifier: string;
+  issuedAt: number;
+}
+
+const isOAuthProvider = (value: string): value is OAuthProvider =>
+  value === 'google' || value === 'github';
+
+function getAppOrigin(): string {
+  const configuredUrl =
+    process.env.APP_URL ||
+    (process.env.NODE_ENV === 'production' ? '' : `http://localhost:${process.env.PORT || 3000}`);
+  if (!configuredUrl) {
+    throw new Error('APP_URL debe configurarse antes de habilitar OAuth.');
+  }
+
+  const url = new URL(configuredUrl);
+  if (
+    (url.protocol !== 'https:' && url.hostname !== 'localhost') ||
+    (url.pathname !== '/' && url.pathname !== '') ||
+    url.search ||
+    url.hash ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error('APP_URL debe ser el origen HTTPS de esta aplicación.');
+  }
+
+  return url.origin;
+}
+
+function getOAuthCredentials(provider: OAuthProvider) {
+  const credentials =
+    provider === 'google'
+      ? {
+          clientId: process.env.GOOGLE_CLIENT_ID,
+          clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+        }
+      : {
+          clientId: process.env.GITHUB_CLIENT_ID,
+          clientSecret: process.env.GITHUB_CLIENT_SECRET,
+        };
+
+  const { clientId, clientSecret } = credentials;
+  if (typeof clientId !== 'string' || typeof clientSecret !== 'string') {
+    throw new Error(`Faltan las credenciales de OAuth para ${provider}.`);
+  }
+  return { clientId, clientSecret };
+}
+
+function getOAuthSessionSecret(): string {
+  const secret = process.env.OAUTH_SESSION_SECRET;
+  if (!secret || Buffer.byteLength(secret) < 32) {
+    throw new Error('OAUTH_SESSION_SECRET debe tener al menos 32 bytes.');
+  }
+  return secret;
+}
+
+function cookieValue(req: express.Request, name: string): string | undefined {
+  const cookie = req.headers.cookie
+    ?.split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${name}=`));
+  if (!cookie) return undefined;
+  try {
+    return decodeURIComponent(cookie.slice(name.length + 1));
+  } catch {
+    return undefined;
+  }
+}
+
+function cookieOptions(maxAge: number): string {
+  const secure = getAppOrigin().startsWith('https://');
+  return `Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=${secure ? 'None; Secure' : 'Lax'}`;
+}
+
+function sessionCookieName(): string {
+  return getAppOrigin().startsWith('https://') ? '__Host-xai_session' : 'xai_session';
+}
+
+function stateCookie(state: OAuthState): string {
+  const encoded = Buffer.from(JSON.stringify(state)).toString('base64url');
+  return `xai_oauth_state=${encodeURIComponent(encoded)}; ${cookieOptions(600)}`;
+}
+
+function clearStateCookie(): string {
+  return `xai_oauth_state=; ${cookieOptions(0)}`;
+}
+
+function safeEqual(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left);
+  const rightBuffer = Buffer.from(right);
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function createSessionCookie(user: OAuthUser): string {
+  const payload = Buffer.from(
+    JSON.stringify({ user, expiresAt: Date.now() + 8 * 60 * 60 * 1000 })
+  ).toString('base64url');
+  const signature = createHmac('sha256', getOAuthSessionSecret()).update(payload).digest('base64url');
+  return `${sessionCookieName()}=${payload}.${signature}; ${cookieOptions(8 * 60 * 60)}`;
+}
+
+function readSessionCookie(req: express.Request): OAuthUser | null {
+  const value = cookieValue(req, sessionCookieName());
+  if (!value) return null;
+
+  const separator = value.lastIndexOf('.');
+  if (separator <= 0) return null;
+  const payload = value.slice(0, separator);
+  const signature = value.slice(separator + 1);
+  const expected = createHmac('sha256', getOAuthSessionSecret()).update(payload).digest('base64url');
+  if (!safeEqual(signature, expected)) return null;
+
+  try {
+    const session = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (
+      typeof session.expiresAt !== 'number' ||
+      session.expiresAt <= Date.now() ||
+      !session.user ||
+      !isOAuthProvider(session.user.provider) ||
+      typeof session.user.id !== 'string'
+    ) {
+      return null;
+    }
+    return session.user as OAuthUser;
+  } catch {
+    return null;
+  }
+}
+
+async function exchangeOAuthCode(
+  provider: OAuthProvider,
+  code: string,
+  verifier: string,
+  redirectUri: string
+): Promise<OAuthUser> {
+  const { clientId, clientSecret } = getOAuthCredentials(provider);
+  const tokenUrl =
+    provider === 'google'
+      ? 'https://oauth2.googleapis.com/token'
+      : 'https://github.com/login/oauth/access_token';
+  const tokenResponse = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: verifier,
+      ...(provider === 'google' ? { grant_type: 'authorization_code' } : {}),
+    }),
+  });
+  if (!tokenResponse.ok) {
+    throw new Error(`El proveedor ${provider} rechazó el intercambio OAuth.`);
+  }
+
+  const tokenData = (await tokenResponse.json()) as { access_token?: string; error?: string };
+  if (!tokenData.access_token) {
+    throw new Error(`El proveedor ${provider} no devolvió un token de acceso.`);
+  }
+
+  const profileResponse = await fetch(
+    provider === 'google'
+      ? 'https://openidconnect.googleapis.com/v1/userinfo'
+      : 'https://api.github.com/user',
+    {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: 'application/json',
+        ...(provider === 'github' ? { 'User-Agent': 'XAI-Studio-OAuth' } : {}),
+      },
+    }
+  );
+  if (!profileResponse.ok) {
+    throw new Error(`No se pudo obtener el perfil de ${provider}.`);
+  }
+
+  if (provider === 'google') {
+    const profile = (await profileResponse.json()) as {
+      sub?: string;
+      name?: string;
+      email?: string;
+      picture?: string;
+    };
+    if (!profile.sub) throw new Error('Google no devolvió un identificador de usuario.');
+    return {
+      provider,
+      id: profile.sub,
+      name: profile.name || profile.email || 'Cuenta de Google',
+      email: profile.email || null,
+      avatarUrl: profile.picture || null,
+    };
+  }
+
+  const profile = (await profileResponse.json()) as {
+    id?: number;
+    login?: string;
+    name?: string | null;
+    email?: string | null;
+    avatar_url?: string;
+  };
+  if (typeof profile.id !== 'number') throw new Error('GitHub no devolvió un identificador de usuario.');
+
+  let email = profile.email || null;
+  if (!email) {
+    const emailsResponse = await fetch('https://api.github.com/user/emails', {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'XAI-Studio-OAuth',
+      },
+    });
+    if (emailsResponse.ok) {
+      const emails = (await emailsResponse.json()) as Array<{
+        email: string;
+        primary: boolean;
+        verified: boolean;
+      }>;
+      email = emails.find((item) => item.primary && item.verified)?.email || null;
+    }
+  }
+
+  return {
+    provider,
+    id: String(profile.id),
+    name: profile.name || profile.login || 'Cuenta de GitHub',
+    email,
+    avatarUrl: profile.avatar_url || null,
+  };
+}
+
+app.get('/auth/session', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const user = readSessionCookie(req);
+    return res.json({ authenticated: Boolean(user), user });
+  } catch (error) {
+    console.error('Error al leer la sesión OAuth:', error);
+    return res.status(503).json({ error: 'La sesión OAuth no está configurada.' });
+  }
+});
+
+app.get('/auth/:provider', (req, res) => {
+  const provider = String(req.params.provider);
+  if (!isOAuthProvider(provider)) {
+    return res.status(404).send('Proveedor OAuth no compatible.');
+  }
+
+  try {
+    const { clientId } = getOAuthCredentials(provider);
+    const redirectUri = `${getAppOrigin()}/auth/callback`;
+    const state = randomBytes(32).toString('base64url');
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const url = new URL(
+      provider === 'google'
+        ? 'https://accounts.google.com/o/oauth2/v2/auth'
+        : 'https://github.com/login/oauth/authorize'
+    );
+    url.search = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope:
+        provider === 'google'
+          ? 'openid email profile'
+          : 'read:user user:email',
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      ...(provider === 'google' ? { access_type: 'online' } : {}),
+    }).toString();
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Set-Cookie',
+      stateCookie({ provider, state, verifier, issuedAt: Date.now() })
+    );
+    return res.redirect(url.toString());
+  } catch (error) {
+    console.error(`Error al iniciar OAuth con ${provider}:`, error);
+    return res.status(503).send('OAuth no está configurado en el servidor.');
+  }
+});
+
+app.get('/auth/callback', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  try {
+    res.setHeader('Set-Cookie', clearStateCookie());
+    const encodedState = cookieValue(req, 'xai_oauth_state');
+    const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!encodedState || !returnedState) {
+      return res.redirect(`${getAppOrigin()}/?oauth_error=invalid_state`);
+    }
+
+    const storedState = JSON.parse(Buffer.from(encodedState, 'base64url').toString('utf8')) as OAuthState;
+    if (
+      !isOAuthProvider(storedState.provider) ||
+      !storedState.state ||
+      !storedState.verifier ||
+      typeof storedState.issuedAt !== 'number' ||
+      storedState.issuedAt > Date.now() ||
+      Date.now() - storedState.issuedAt > 10 * 60 * 1000 ||
+      !safeEqual(storedState.state, returnedState)
+    ) {
+      return res.redirect(`${getAppOrigin()}/?oauth_error=invalid_state`);
+    }
+    if (typeof req.query.error === 'string') {
+      return res.redirect(`${getAppOrigin()}/?oauth_error=cancelled`);
+    }
+    if (typeof req.query.code !== 'string') {
+      return res.redirect(`${getAppOrigin()}/?oauth_error=callback_failed`);
+    }
+
+    const user = await exchangeOAuthCode(
+      storedState.provider,
+      req.query.code,
+      storedState.verifier,
+      `${getAppOrigin()}/auth/callback`
+    );
+    res.append('Set-Cookie', createSessionCookie(user));
+    return res.redirect(`${getAppOrigin()}/?oauth=connected`);
+  } catch (error) {
+    console.error('Error en callback OAuth:', error);
+    try {
+      return res.redirect(`${getAppOrigin()}/?oauth_error=callback_failed`);
+    } catch {
+      return res.status(500).send('No se pudo completar OAuth.');
+    }
+  }
+});
+
+app.post('/auth/logout', (req, res) => {
+  try {
+    if (req.get('origin') !== getAppOrigin()) {
+      return res.status(403).json({ error: 'Origen no autorizado.' });
+    }
+    res.setHeader('Set-Cookie', `${sessionCookieName()}=; ${cookieOptions(0)}`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(204).end();
+  } catch (error) {
+    console.error('Error al cerrar sesión OAuth:', error);
+    return res.status(503).json({ error: 'No se pudo cerrar la sesión OAuth.' });
+  }
+});
 
 const appResponseSchema: Schema = {
   type: Type.OBJECT,

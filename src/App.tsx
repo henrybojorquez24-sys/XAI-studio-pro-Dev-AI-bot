@@ -20,6 +20,8 @@ import {
   Send,
   Plus,
   Menu,
+  Github,
+  LogOut,
 } from 'lucide-react';
 import { MatrixServerBackground } from './components/MatrixServerBackground';
 import { XAIBotAvatar } from './components/XAIBotAvatar';
@@ -28,6 +30,17 @@ interface ChatMessage {
   role: 'user' | 'model';
   content: string;
   timestamp: string;
+}
+
+interface OAuthSession {
+  authenticated: boolean;
+  user?: {
+    provider: 'google' | 'github';
+    id: string;
+    name: string;
+    email: string | null;
+    avatarUrl: string | null;
+  } | null;
 }
 
 interface Project {
@@ -432,6 +445,8 @@ export default function App() {
   );
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [attachedFile, setAttachedFile] = useState<{ name: string; content: string } | null>(null);
+  const [oauthSession, setOAuthSession] = useState<OAuthSession>({ authenticated: false });
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   useEffect(() => {
     localStorage.setItem('xtudio_asistem_projects', JSON.stringify(projects));
@@ -443,6 +458,52 @@ export default function App() {
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const oauthResult = params.get('oauth');
+    const oauthError = params.get('oauth_error');
+
+    if (oauthResult === 'connected') {
+      addToast('OAuth conectado correctamente.');
+    } else if (oauthError) {
+      const errorMessages: Record<string, string> = {
+        invalid_state: 'La verificación de seguridad OAuth expiró o no es válida. Inténtalo otra vez.',
+        cancelled: 'Se canceló la conexión OAuth.',
+        callback_failed: 'No se pudo completar la conexión OAuth.',
+      };
+      addToast(errorMessages[oauthError] || 'No se pudo completar la conexión OAuth.', 'error');
+    }
+
+    if (oauthResult || oauthError) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    fetch('/auth/session', { credentials: 'same-origin' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('No se pudo consultar la sesión OAuth.');
+        return (await response.json()) as OAuthSession;
+      })
+      .then(setOAuthSession)
+      .catch(() => addToast('No se pudo consultar la sesión OAuth.', 'error'));
+  }, []);
+
+  const logoutOAuth = async () => {
+    setIsLoggingOut(true);
+    try {
+      const response = await fetch('/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      if (!response.ok) throw new Error('No se pudo cerrar la sesión OAuth.');
+      setOAuthSession({ authenticated: false });
+      addToast('Sesión OAuth cerrada.');
+    } catch {
+      addToast('No se pudo cerrar la sesión OAuth.', 'error');
+    } finally {
+      setIsLoggingOut(false);
+    }
   };
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
@@ -1533,6 +1594,57 @@ export default function App() {
                 </div>
               </div>
             </div>
+            <section className="space-y-3 border-t border-[#00ff41]/25 pt-4">
+              <div>
+                <h4 className="text-sm font-bold text-white">Conexión OAuth</h4>
+                <p className="mt-1 text-[11px] text-emerald-200/70">
+                  Callback de este entorno:{' '}
+                  <code className="break-all text-[#00ff41]">{window.location.origin}/auth/callback</code>
+                </p>
+              </div>
+              {oauthSession.authenticated && oauthSession.user ? (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#00ff41]/25 bg-[#06180a] p-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-white">
+                      Conectado con {oauthSession.user.provider === 'google' ? 'Google' : 'GitHub'}
+                    </p>
+                    <p className="truncate text-[11px] text-emerald-200/70">
+                      {oauthSession.user.name}
+                      {oauthSession.user.email ? ` · ${oauthSession.user.email}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    onClick={logoutOAuth}
+                    disabled={isLoggingOut}
+                    className="flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300/20 px-2.5 py-2 text-[11px] text-emerald-100 hover:border-[#00ff41]/50 disabled:opacity-50"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    {isLoggingOut ? 'Cerrando...' : 'Desconectar'}
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <a
+                    href="/auth/google"
+                    className="flex items-center justify-center rounded-xl border border-[#00ff41]/30 bg-[#06180a] px-3 py-2.5 text-xs font-semibold text-white hover:border-[#00ff41] hover:text-[#00ff41]"
+                  >
+                    Conectar Google
+                  </a>
+                  <a
+                    href="/auth/github"
+                    className="flex items-center justify-center gap-2 rounded-xl border border-[#00ff41]/30 bg-[#06180a] px-3 py-2.5 text-xs font-semibold text-white hover:border-[#00ff41] hover:text-[#00ff41]"
+                  >
+                    <Github className="h-4 w-4" />
+                    Conectar GitHub
+                  </a>
+                </div>
+              )}
+              <p className="text-[11px] leading-relaxed text-emerald-200/60">
+                Configura GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID,
+                GITHUB_CLIENT_SECRET y OAUTH_SESSION_SECRET en Secretos. Las credenciales y los
+                tokens no se muestran en el navegador; en esta versión, los tokens no se conservan.
+              </p>
+            </section>
             <div className="flex justify-end pt-2">
               <button
                 onClick={() => setIsSettingsOpen(false)}
