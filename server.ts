@@ -1,18 +1,121 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
+import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import { createHmac, randomBytes, timingSafeEqual, createHash } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type, Schema } from '@google/genai';
+import {
+  OAuthProvider,
+  OAuthUser,
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  deleteSession,
+  getExpectedOrigin,
+  getRedirectUri,
+  getSession,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  saveSession,
+} from './server/oauthHelpers.ts';
 
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-app.use(cors());
+app.set('trust proxy', 1);
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || origin === getExpectedOrigin()) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
+    credentials: true,
+  }),
+);
 app.use(express.json({ limit: '10mb' }));
+app.use(cookieParser());
+
+const BASE_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/',
+};
+
+const STATE_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/auth/callback',
+};
+
+function getProviderConfig(provider: OAuthProvider) {
+  if (provider === 'google') {
+    return {
+      provider,
+      label: 'Google',
+      clientId: process.env['GOOGLE_CLIENT_ID'] || '',
+      clientSecret: process.env['GOOGLE_CLIENT_SECRET'] || '',
+      authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      tokenUrl: 'https://oauth2.googleapis.com/token',
+      scope: 'openid email profile',
+      envHint: 'GOOGLE_CLIENT_ID y GOOGLE_CLIENT_SECRET',
+    };
+  }
+  return {
+    provider,
+    label: 'GitHub',
+    clientId: process.env['GITHUB_CLIENT_ID'] || '',
+    clientSecret: process.env['GITHUB_CLIENT_SECRET'] || '',
+    authorizeUrl: 'https://github.com/login/oauth/authorize',
+    tokenUrl: 'https://github.com/login/oauth/access_token',
+    scope: 'read:user user:email',
+    envHint: 'GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET',
+  };
+}
+
+async function fetchProviderUser(provider: OAuthProvider, accessToken: string): Promise<OAuthUser | undefined> {
+  try {
+    if (provider === 'google') {
+      const resp = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!resp.ok) return undefined;
+      const data = (await resp.json()) as { name?: string; email?: string; picture?: string };
+      return {
+        name: data.name || data.email || 'Usuario de Google',
+        email: data.email,
+        avatar: data.picture,
+      };
+    }
+
+    const resp = await fetch('https://api.github.com/user', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        'User-Agent': 'Xtudio-asistem-AIbot',
+      },
+    });
+    if (!resp.ok) return undefined;
+    const data = (await resp.json()) as { login?: string; name?: string; email?: string; avatar_url?: string };
+    return {
+      name: data.name || data.login || 'Usuario de GitHub',
+      email: data.email,
+      avatar: data.avatar_url,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 const apiKey = process.env.GEMINI_API_KEY || '';
 const ai = new GoogleGenAI({ apiKey: apiKey });
@@ -507,10 +610,155 @@ app.post('/api/enhance', async (req, res) => {
   }
 });
 
-async function startServer() {
-  const PORT = Number(process.env.PORT) || 3000;
+app.get('/api/auth/url', (req, res) => {
+  const rawProvider = typeof req.query['provider'] === 'string' ? req.query['provider'] : undefined;
+  let provider: OAuthProvider;
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (rawProvider === 'google' || rawProvider === 'github') {
+    provider = rawProvider;
+  } else if (!rawProvider) {
+    provider = process.env['GOOGLE_CLIENT_ID']
+      ? 'google'
+      : process.env['GITHUB_CLIENT_ID']
+      ? 'github'
+      : 'google';
+  } else {
+    res.status(400).json({ error: 'Proveedor OAuth no válido.' });
+    return;
+  }
+
+  const cfg = getProviderConfig(provider);
+  if (!cfg.clientId || !cfg.clientSecret) {
+    res.status(400).json({
+      error: `Faltan las credenciales de ${cfg.label}. Configura ${cfg.envHint} en Settings > Secrets.`,
+    });
+    return;
+  }
+
+  const { state, nonce } = createOAuthState(provider);
+  res.cookie(STATE_COOKIE_NAME, nonce, {
+    ...STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({
+    client_id: cfg.clientId,
+    redirect_uri: getRedirectUri('/auth/callback'),
+    response_type: 'code',
+    scope: cfg.scope,
+    state,
+  });
+
+  if (provider === 'google') {
+    params.set('access_type', 'online');
+    params.set('prompt', 'select_account');
+  }
+
+  res.json({ url: `${cfg.authorizeUrl}?${params.toString()}` });
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+  res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_BASE);
+
+  const stateCheck = consumeOAuthState(state, stateNonce);
+  if (error || !code || !stateCheck.valid || !stateCheck.provider) {
+    res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, error || 'Estado OAuth inválido o expirado'));
+    return;
+  }
+
+  const cfg = getProviderConfig(stateCheck.provider);
+  if (!cfg.clientId || !cfg.clientSecret) {
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, `Faltan credenciales de ${cfg.label} en el servidor.`));
+    return;
+  }
+
+  try {
+    const tokenResp = await fetch(cfg.tokenUrl, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: cfg.clientId,
+        client_secret: cfg.clientSecret,
+        code,
+        redirect_uri: getRedirectUri('/auth/callback'),
+      }),
+    });
+
+    const rawText = await tokenResp.text();
+    let tokenData: { access_token?: string; error?: string; error_description?: string } = {};
+    try {
+      tokenData = JSON.parse(rawText);
+    } catch {
+      throw new Error('Respuesta inválida del proveedor OAuth');
+    }
+
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || tokenData.error || 'Error al intercambiar el código OAuth');
+    }
+
+    const user = await fetchProviderUser(cfg.provider, tokenData.access_token);
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    saveSession(sessionId, tokenData.access_token, cfg.provider, user);
+
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...BASE_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.type('html').send(renderOAuthCallbackHtml(true));
+  } catch (err) {
+    console.error('OAuth callback error:', err);
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'No se pudo completar el intercambio de token OAuth.'));
+  }
+});
+
+app.get('/api/auth/status', (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  res.json({
+    connected: Boolean(session),
+    provider: session?.provider ?? null,
+    user: session?.user ?? null,
+    configuredProviders: {
+      google: Boolean(process.env['GOOGLE_CLIENT_ID'] && process.env['GOOGLE_CLIENT_SECRET']),
+      github: Boolean(process.env['GITHUB_CLIENT_ID'] && process.env['GITHUB_CLIENT_SECRET']),
+    },
+    callbackUrl: getRedirectUri('/auth/callback'),
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Origen no permitido' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  deleteSession(sid);
+  res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+async function startServer() {
+  const PORT = Number(process.env['PORT']) || 3000;
+
+  if (process.env['NODE_ENV'] !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: 'spa',
@@ -518,7 +766,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.join(__dirname, 'dist')));
-    app.get('*', (_, res) => {
+    app.get(/.*/, (_, res) => {
       res.sendFile(path.join(__dirname, 'dist', 'index.html'));
     });
   }

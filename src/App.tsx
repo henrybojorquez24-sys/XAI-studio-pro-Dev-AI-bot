@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles,
   Clock,
@@ -20,41 +20,12 @@ import {
   Send,
   Plus,
   Menu,
-  Github,
-  LogOut,
+  ShieldCheck,
 } from 'lucide-react';
 import { MatrixServerBackground } from './components/MatrixServerBackground';
 import { XAIBotAvatar } from './components/XAIBotAvatar';
-
-interface ChatMessage {
-  role: 'user' | 'model';
-  content: string;
-  timestamp: string;
-}
-
-interface OAuthSession {
-  authenticated: boolean;
-  user?: {
-    provider: 'google' | 'github';
-    id: string;
-    name: string;
-    email: string | null;
-    avatarUrl: string | null;
-  } | null;
-}
-
-interface Project {
-  id: string;
-  title: string;
-  prompt: string;
-  code: string;
-  model: string;
-  mode?: 'build' | 'chat';
-  createdAt: string;
-  updatedAt: string;
-  chats: ChatMessage[];
-  isTemplate?: boolean;
-}
+import { OAuthModal, OAuthStatus } from './components/OAuthModal';
+import { loadProjects, saveProjects, Project } from './utils/projectStorage';
 
 const TEMPLATES: Project[] = [
   {
@@ -415,17 +386,9 @@ const TEMPLATES: Project[] = [
 export default function App() {
   const [currentView, setCurrentView] = useState<'playground' | 'workspace' | 'history' | 'myapps' | 'gallery' | 'usage'>('playground');
   const [studioMode, setStudioMode] = useState<'build' | 'chat'>('build');
-  const [projects, setProjects] = useState<Project[]>(() => {
-    const saved = localStorage.getItem('xtudio_asistem_projects') || localStorage.getItem('gemini_studio_projects');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {
-        return TEMPLATES;
-      }
-    }
-    return TEMPLATES;
-  });
+  const [projects, setProjects] = useState<Project[]>(TEMPLATES);
+  const [isStorageReady, setIsStorageReady] = useState(false);
+  const quotaWarnedRef = useRef(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [mainPrompt, setMainPrompt] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
@@ -438,6 +401,8 @@ export default function App() {
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isMotorDrawerOpen, setIsMotorDrawerOpen] = useState(false);
+  const [isOAuthModalOpen, setIsOAuthModalOpen] = useState(false);
+  const [oauthStatus, setOAuthStatus] = useState<OAuthStatus | null>(null);
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(32768);
   const [systemInstruction, setSystemInstruction] = useState(
@@ -445,12 +410,44 @@ export default function App() {
   );
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [attachedFile, setAttachedFile] = useState<{ name: string; content: string } | null>(null);
-  const [oauthSession, setOAuthSession] = useState<OAuthSession>({ authenticated: false });
-  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   useEffect(() => {
-    localStorage.setItem('xtudio_asistem_projects', JSON.stringify(projects));
-  }, [projects]);
+    fetch('/api/auth/status', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: OAuthStatus | null) => {
+        if (data) setOAuthStatus(data);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    loadProjects(TEMPLATES).then((loaded) => {
+      if (!active) return;
+      setProjects((current) => {
+        const templateIds = new Set(TEMPLATES.map((t) => t.id));
+        const createdDuringLoad = current.filter((p) => !templateIds.has(p.id));
+        if (createdDuringLoad.length === 0) return loaded;
+        const loadedIds = new Set(loaded.map((p) => p.id));
+        const uniqueNew = createdDuringLoad.filter((p) => !loadedIds.has(p.id));
+        return [...uniqueNew, ...loaded];
+      });
+      setIsStorageReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isStorageReady) return;
+    saveProjects(projects).then((result) => {
+      if (!result.ok && result.quotaExceeded && !quotaWarnedRef.current) {
+        quotaWarnedRef.current = true;
+        addToast('Almacenamiento lleno: elimina proyectos antiguos para liberar espacio.', 'error');
+      }
+    });
+  }, [projects, isStorageReady]);
 
   const addToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
     const id = Math.random().toString(36).substring(2, 9);
@@ -458,52 +455,6 @@ export default function App() {
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
-  };
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const oauthResult = params.get('oauth');
-    const oauthError = params.get('oauth_error');
-
-    if (oauthResult === 'connected') {
-      addToast('OAuth conectado correctamente.');
-    } else if (oauthError) {
-      const errorMessages: Record<string, string> = {
-        invalid_state: 'La verificación de seguridad OAuth expiró o no es válida. Inténtalo otra vez.',
-        cancelled: 'Se canceló la conexión OAuth.',
-        callback_failed: 'No se pudo completar la conexión OAuth.',
-      };
-      addToast(errorMessages[oauthError] || 'No se pudo completar la conexión OAuth.', 'error');
-    }
-
-    if (oauthResult || oauthError) {
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-
-    fetch('/auth/session', { credentials: 'same-origin' })
-      .then(async (response) => {
-        if (!response.ok) throw new Error('No se pudo consultar la sesión OAuth.');
-        return (await response.json()) as OAuthSession;
-      })
-      .then(setOAuthSession)
-      .catch(() => addToast('No se pudo consultar la sesión OAuth.', 'error'));
-  }, []);
-
-  const logoutOAuth = async () => {
-    setIsLoggingOut(true);
-    try {
-      const response = await fetch('/auth/logout', {
-        method: 'POST',
-        credentials: 'same-origin',
-      });
-      if (!response.ok) throw new Error('No se pudo cerrar la sesión OAuth.');
-      setOAuthSession({ authenticated: false });
-      addToast('Sesión OAuth cerrada.');
-    } catch {
-      addToast('No se pudo cerrar la sesión OAuth.', 'error');
-    } finally {
-      setIsLoggingOut(false);
-    }
   };
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
@@ -848,6 +799,24 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => setIsOAuthModalOpen(true)}
+            className="px-3 py-2 bg-[#071a0b] hover:bg-[#0c2912] border border-[#00ff41]/35 text-xs text-emerald-100 rounded-xl font-medium transition flex items-center gap-2 whitespace-nowrap shrink-0"
+            title="Configurar o conectar OAuth 2.0 manual"
+          >
+            {oauthStatus?.connected && oauthStatus.user?.avatar ? (
+              <img
+                src={oauthStatus.user.avatar}
+                alt={oauthStatus.user.name}
+                className="w-4 h-4 rounded-full object-cover"
+              />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 text-[#00ff41]" />
+            )}
+            <span className="max-w-[130px] truncate">
+              {oauthStatus?.connected && oauthStatus.user ? oauthStatus.user.name : 'Conectar OAuth'}
+            </span>
+          </button>
           <button
             onClick={() => {
               setActiveProjectId(null);
@@ -1593,58 +1562,25 @@ export default function App() {
                   XAIbot · Conectada en servidor
                 </div>
               </div>
-            </div>
-            <section className="space-y-3 border-t border-[#00ff41]/25 pt-4">
               <div>
-                <h4 className="text-sm font-bold text-white">Conexión OAuth</h4>
-                <p className="mt-1 text-[11px] text-emerald-200/70">
-                  Callback de este entorno:{' '}
-                  <code className="break-all text-[#00ff41]">{window.location.origin}/auth/callback</code>
-                </p>
+                <label className="text-xs text-emerald-200/80 block mb-1">Autenticación OAuth 2.0</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsOpen(false);
+                    setIsOAuthModalOpen(true);
+                  }}
+                  className="w-full p-3 bg-[#06180a] hover:bg-[#0c2912] border border-[#00ff41]/30 rounded-xl text-xs text-emerald-100 flex items-center justify-between transition"
+                >
+                  <span>
+                    {oauthStatus?.connected && oauthStatus.user
+                      ? `Conectado: ${oauthStatus.user.name}`
+                      : 'Habilitar / Conectar OAuth Manual'}
+                  </span>
+                  <ShieldCheck className="w-4 h-4 text-[#00ff41]" />
+                </button>
               </div>
-              {oauthSession.authenticated && oauthSession.user ? (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#00ff41]/25 bg-[#06180a] p-3">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-white">
-                      Conectado con {oauthSession.user.provider === 'google' ? 'Google' : 'GitHub'}
-                    </p>
-                    <p className="truncate text-[11px] text-emerald-200/70">
-                      {oauthSession.user.name}
-                      {oauthSession.user.email ? ` · ${oauthSession.user.email}` : ''}
-                    </p>
-                  </div>
-                  <button
-                    onClick={logoutOAuth}
-                    disabled={isLoggingOut}
-                    className="flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300/20 px-2.5 py-2 text-[11px] text-emerald-100 hover:border-[#00ff41]/50 disabled:opacity-50"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    {isLoggingOut ? 'Cerrando...' : 'Desconectar'}
-                  </button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  <a
-                    href="/auth/google"
-                    className="flex items-center justify-center rounded-xl border border-[#00ff41]/30 bg-[#06180a] px-3 py-2.5 text-xs font-semibold text-white hover:border-[#00ff41] hover:text-[#00ff41]"
-                  >
-                    Conectar Google
-                  </a>
-                  <a
-                    href="/auth/github"
-                    className="flex items-center justify-center gap-2 rounded-xl border border-[#00ff41]/30 bg-[#06180a] px-3 py-2.5 text-xs font-semibold text-white hover:border-[#00ff41] hover:text-[#00ff41]"
-                  >
-                    <Github className="h-4 w-4" />
-                    Conectar GitHub
-                  </a>
-                </div>
-              )}
-              <p className="text-[11px] leading-relaxed text-emerald-200/60">
-                Configura GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GITHUB_CLIENT_ID,
-                GITHUB_CLIENT_SECRET y OAUTH_SESSION_SECRET en Secretos. Las credenciales y los
-                tokens no se muestran en el navegador; en esta versión, los tokens no se conservan.
-              </p>
-            </section>
+            </div>
             <div className="flex justify-end pt-2">
               <button
                 onClick={() => setIsSettingsOpen(false)}
@@ -1694,6 +1630,7 @@ export default function App() {
                   <option value={4096}>4,096 tokens</option>
                   <option value={8192}>8,192 tokens (Recomendado)</option>
                   <option value={16384}>16,384 tokens (Apps grandes)</option>
+                  <option value={32768}>32,768 tokens (Máximo)</option>
                 </select>
               </div>
               <div>
@@ -1720,6 +1657,15 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Manual OAuth Modal */}
+      <OAuthModal
+        isOpen={isOAuthModalOpen}
+        onClose={() => setIsOAuthModalOpen(false)}
+        status={oauthStatus}
+        onStatusChange={setOAuthStatus}
+        onNotify={addToast}
+      />
     </div>
   );
 }
